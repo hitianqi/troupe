@@ -82,11 +82,12 @@ const writtenAt = (path: string): { bytes: string; at: number } | undefined => {
   try { return { bytes: readFileSync(path, 'utf8'), at: statSync(path).mtimeMs } } catch { return undefined }
 }
 
-/** What the orchestrator has not been told yet: gate answers made in the panel, oldest first, then the panel's language, then for each role its answered waits and its finish. */
+/** Untold gate answers, panel language, role waits and finishes, and unfinished role exits. */
 export const pendingNotices = (r: Runtime, m: Mission, events: Logged[], since: string): Notice[] => {
   const told = said(events)
   const folded = fold(events)
   const notices: Notice[] = []
+  const unfinished: { name: string; pane: string; owner: string; key: string }[] = []
   for (const e of events) {
     if (e.ev !== 'gate-answer' || e.by !== 'panel' || e.at < since) continue
     const gate = folded.gates.get(e.gate)
@@ -114,12 +115,32 @@ export const pendingNotices = (r: Runtime, m: Mission, events: Logged[], since: 
       const key = `answer:${name}:${answer.at}`
       if (!told.has(key)) notices.push({ key, text: answer.then === 'working' ? `Role ${name} was answered in its window and went on working.` : `Role ${name} was stopped in its window: its dialog was denied or interrupted, and its turn ended.` })
     }
-    if (!finished) continue
+    if (!finished) {
+      // Dispatch and send archive the old result before starting work, so don't compare file and
+      // log timestamps: a fast role can write a valid result before its launch is logged.
+      if (opened.owner) {
+        const key = `exit:${name}:${opened.owner}`
+        if (!told.has(key)) unfinished.push({ name, pane: opened.pane, owner: opened.owner, key })
+      }
+      continue
+    }
     // The role's own report that its turn ended; an adapter that reports nothing has only its result.
     const turn = activity?.turn ?? (agent?.usage === undefined ? undefined : turnOf(r, agent, opened, ''))
     if (turn !== undefined && turn !== 'ready') continue
     const key = `role:${name}:${createHash('sha256').update(written.bytes).digest('hex').slice(0, 16)}`
     if (!told.has(key)) notices.push({ key, text: `Role ${name} finished: ${result.status}: ${result.summary}. Its result is ${path}.` })
+  }
+
+  if (unfinished.length > 0) {
+    const listed = tmux(['list-panes', '-a', '-F', '#{pane_id}\t#{pane_dead}\t#{@troupe-owner}'], r.run, r.env)
+    // Only a successful snapshot can establish that a pane is gone. Match the owner as
+    // well as the pane ID; the same ID in a later tmux server need not be this launch.
+    if (listed.code === 0) {
+      const panes = new Set(listed.out.split('\n'))
+      for (const { name, pane, owner, key } of unfinished) {
+        if (!panes.has(`${pane}\t0\t${owner}`)) notices.push({ key, text: `Role ${name} exited without a result.` })
+      }
+    }
   }
 
   return notices.map(one => ({ ...one, text: one.text.replace(/\s+/g, ' ').trim() }))

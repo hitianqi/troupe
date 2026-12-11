@@ -186,3 +186,39 @@ test('a language switch in the panel is told once, the last one only; the choice
   saveLang(home, 'zh')
   assert.equal(langOf(home, { LANG: 'en_US.UTF-8' }), 'zh', 'the saved choice beats the locale')
 })
+
+test('an owned role that exits without a result is reported once per launch', t => {
+  const { home, log, worktree, stamp, result } = answerSetup(t, 'api')
+  const m = { name: 'm1', log, hash: 'h', agents: { claude: AGENTS.claude } }
+  const launch = (owner, s) => append(log, 'cli', {
+    ev: 'dispatch', role: 'api', session: '$1', window: '@1', pane: '%1', owner, worktree,
+    branch: 'role/m1/api', base: 'abc', argv: ['claude'], agent: 'claude',
+  }, new Date(stamp(s)))
+  let probe = { code: 0, out: '%1\t0\towner-a\n%2\t0\t\n', err: '' }
+  const r = { home, env: {}, run: (command, args) => {
+    assert.equal(command, 'tmux')
+    assert.ok(args.includes('list-panes'))
+    return probe
+  } }
+  const pending = () => pendingNotices(r, m, readLog(log).events, stamp(1))
+
+  launch('owner-a', 2)
+  assert.deepEqual(pending(), [], 'a running role may not have written a result yet')
+  probe = { code: 1, out: '', err: 'could not query tmux' }
+  assert.deepEqual(pending(), [], 'unavailable pane data is not an exit')
+  probe = { code: 0, out: '%1\t1\towner-a\n%2\t0\t\n', err: '' }
+  const [notice] = pending()
+  assert.equal(notice?.text, 'Role api exited without a result.')
+  append(log, 'panel', { ev: 'notice', ...notice }, new Date(stamp(3)))
+  probe.out = '%2\t0\t\n'
+  assert.deepEqual(pending(), [], 'removing the already-reported dead pane is not a second exit')
+
+  launch('owner-b', 4)
+  const [again] = pending()
+  assert.equal(again?.text, notice.text, 'a relaunched role can disappear again')
+  assert.notEqual(again?.key, notice.key)
+  result('---\nstatus: done\nsummary: finished\n---\n', 5)
+  assert.ok(!pending().some(next => next.text.includes('exited')), 'a valid result is not an exit without a result')
+  append(log, 'cli', { ev: 'close', role: 'api' }, new Date(stamp(6)))
+  assert.deepEqual(pending(), [], 'an explicitly closed role needs no wake-up')
+})
